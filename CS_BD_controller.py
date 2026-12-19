@@ -82,6 +82,7 @@ REPORT_MESSAGES = [
     "ভুয়া লেনদেনের নামে সাধারণ মানুষের টাকা চুরি করছে।",
 ]
 
+# CS_BD সিম্পল ইমোজি লিস্ট
 SIMPLE_EMOJIS = [
     "👍", "❤️", "🔥", "🎉", "👏",
     "😁", "😍", "🤩", "💯", "🙏",
@@ -90,6 +91,7 @@ SIMPLE_EMOJIS = [
     "🕊️", "🐳", "💊", "🌭", "🍌",
 ]
 
+# CS_BD রেয়ার ও কান্নার ইমোজি লিস্ট
 RARE_EMOJIS = [
     "🦄", "👾", "🪩", "🧨", "🫡",
     "🫠", "🥶", "🗿", "👑", "⚡",
@@ -98,28 +100,37 @@ RARE_EMOJIS = [
     "😩", "😫", "🥺", "🥀", "👻",
     "🎭", "🔮", "🗡️", "🖤", "🌪️",
 ]
+
+# নতুন ফিচার: আউল-ফাউল / ক্যাওস ইমোজি লিস্ট (০.০ সেকেন্ডে অটো-রোটেশন)
+CHAOS_EMOJIS = [
+    "💩", "🤮", "🤡", "🥴", "🥵", "🥶", "🤬", "🤯", "🫠", "🫡",
+    "🍌", "🌭", "💊", "🤡", "👻", "💀", "👽", "👾", "🤖", "💩",
+    "🦆", "🐸", "🐒", "🐷", "🦄", "🐳", "🦠", "🧻", "🧨", "🔪",
+    "💔", "🥀", "👎", "🖕", "🙈", "🙉", "🙊", "🌀", "⚡", "🔥",
+]
 # ========================================================
 
 bot = telebot.TeleBot(BOT_TOKEN)
-pending_links = {}
-saved_links = {}
-login_states = {}
-auto_chat_tasks = {}
-admin_speed_modes = {}
-hosted_processes = {}
+pending_links = {}         # admin_id -> সর্বশেষ লিংক
+saved_links = {}           # admin_id -> list[str]
+login_states = {}          # admin_id -> dict(step, ...)
+auto_chat_tasks = {}       # admin_id -> list[dict]
+chaos_react_tasks = {}     # admin_id -> dict(stop_event, target, cycles, thread)
+admin_speed_modes = {}     # admin_id -> "low" | "medium" | "half" | "full"
+hosted_processes = {}      # bot_id -> dict(name, dir, entry, proc, log_path, started_at)
 report_logs_guard = threading.Lock()
 
 loop = asyncio.new_event_loop()
 loop_ready = threading.Event()
 session_locks = {}
 session_locks_guard = threading.Lock()
-persistent_clients = {}
-discussion_cache = {}
-session_cooldowns = {}
-dead_sessions = set()
+persistent_clients = {}      # abs_session_base -> TelegramClient
+discussion_cache = {}        # (abs_session_base, str(peer), msg_id) -> (entity, reply_to_id)
+session_cooldowns = {}       # abs_session_base -> timestamp (until)
+dead_sessions = set()        # স্থায়ীভাবে ব্যান/রিভোকড সেশন
 
 
-# ================= লগ ও হোস্টিং =================
+# ================= রিপোর্ট লগ (রিপোর্ট চেক) =================
 def load_report_logs() -> list:
     with report_logs_guard:
         if not os.path.exists(REPORT_LOG_FILE):
@@ -134,15 +145,25 @@ def load_report_logs() -> list:
 
 def append_report_log(entry: dict):
     with report_logs_guard:
-        logs = load_report_logs()
+        logs = []
+        if os.path.exists(REPORT_LOG_FILE):
+            try:
+                with open(REPORT_LOG_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        logs = data
+            except Exception:
+                logs = []
         logs.append(entry)
         logs = logs[-100:]
         with open(REPORT_LOG_FILE, "w", encoding="utf-8") as f:
             json.dump(logs, f, ensure_ascii=False, indent=2)
 
 
+# ================= বট হোস্টিং (PY / ZIP) =================
 def _find_entry_script(folder_path: str):
-    for name in ("bot.py", "main.py", "app.py", "run.py", "index.py"):
+    preferred = ["bot.py", "main.py", "app.py", "run.py", "index.py"]
+    for name in preferred:
         candidate = os.path.join(folder_path, name)
         if os.path.isfile(candidate):
             return candidate
@@ -160,6 +181,7 @@ def host_uploaded_bot_file(message, chat_id: int):
     if not doc:
         bot.send_message(chat_id, "❌ দয়া করে একটি .py বা .zip ফাইল পাঠান।")
         return
+
     orig_name = doc.file_name or f"bot_{int(time.time())}.py"
     safe_name = re.sub(r"[^\w.\-]", "_", orig_name)
     lower = safe_name.lower()
@@ -198,6 +220,7 @@ def host_uploaded_bot_file(message, chat_id: int):
         stdout=log_file,
         stderr=subprocess.STDOUT,
     )
+
     hosted_processes[bot_id] = {
         "id": bot_id,
         "name": safe_name,
@@ -208,22 +231,29 @@ def host_uploaded_bot_file(message, chat_id: int):
         "log_path": log_path,
         "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+
     bot.send_message(
         chat_id,
-        f"🚀 বট হোস্ট সফল!\n• ID: {bot_id}\n• ফাইল: {safe_name}\n• Entry: {os.path.basename(entry_script)}\n• PID: {proc.pid}",
+        f"🚀 বট হোস্ট সফল!\n"
+        f"• ID: {bot_id}\n"
+        f"• ফাইল: {safe_name}\n"
+        f"• Entry: {os.path.basename(entry_script)}\n"
+        f"• PID: {proc.pid}",
         reply_markup=build_main_reply_keyboard(),
     )
 
 
-def build_hosted_bots_summary():
+def build_hosted_bots_summary() -> tuple:
     if not hosted_processes:
         return "ℹ️ বর্তমানে কোনো হোস্টেড বট নেই।", None
+
     lines = ["📋 CS_BD হোস্টেড বটসমূহ:"]
     markup = types.InlineKeyboardMarkup(row_width=2)
     for bot_id, info in list(hosted_processes.items()):
-        running = info["proc"].poll() is None
-        status = "🟢 Running" if running else f"🔴 Stopped (code {info['proc'].returncode})"
-        lines.append(f"• {info['name']} [{bot_id}] — PID {info['proc'].pid} ({status})")
+        proc = info["proc"]
+        running = proc.poll() is None
+        status = "🟢 Running" if running else f"🔴 Stopped (code {proc.returncode})"
+        lines.append(f"• {info['name']} [{bot_id}] — PID {proc.pid} ({status})")
         markup.add(
             types.InlineKeyboardButton(f"📜 Log: {bot_id[-5:]}", callback_data=f"bot_log:{bot_id}"),
             types.InlineKeyboardButton(f"⏹️ Stop: {bot_id[-5:]}", callback_data=f"bot_stop:{bot_id}"),
@@ -231,7 +261,7 @@ def build_hosted_bots_summary():
     return "\n".join(lines), markup
 
 
-# ================= হেল্পার =================
+# ================= সাধারণ হেল্পার =================
 def get_speed_mode(admin_id: int) -> str:
     mode = admin_speed_modes.get(admin_id, DEFAULT_SPEED_MODE)
     return mode if mode in SPEED_MODES else DEFAULT_SPEED_MODE
@@ -251,21 +281,38 @@ def record_link(admin_id: int, link: str):
         links.append(link)
 
 
+def stop_chaos_react(admin_id: int) -> bool:
+    task = chaos_react_tasks.pop(admin_id, None)
+    if not task:
+        return False
+    task["stop_event"].set()
+    return True
+
+
 def clear_all_links(admin_id: int) -> int:
-    stopped = stop_auto_chat(admin_id)
+    stopped_chat = stop_auto_chat(admin_id)
+    stopped_chaos = stop_chaos_react(admin_id)
     auto_chat_tasks.pop(admin_id, None)
+
     count = len(saved_links.get(admin_id, []))
     if count == 0 and admin_id in pending_links:
         count = 1
     saved_links.pop(admin_id, None)
     pending_links.pop(admin_id, None)
+
     state = login_states.get(admin_id)
     if state and state.get("step") in (
-        "single_auto_target", "single_auto_payload", "multi_auto_target",
-        "multi_auto_payload", "awaiting_auto_chat_payload", "awaiting_target_check",
+        "single_auto_target",
+        "single_auto_payload",
+        "multi_auto_target",
+        "multi_auto_payload",
+        "awaiting_auto_chat_payload",
+        "awaiting_target_check",
+        "awaiting_chaos_link",
     ):
         login_states.pop(admin_id, None)
-    return count if count > 0 else (1 if stopped else 0)
+
+    return count if count > 0 else (1 if (stopped_chat or stopped_chaos) else 0)
 
 
 def push_status_to_firebase(payload: dict):
@@ -274,7 +321,12 @@ def push_status_to_firebase(payload: dict):
     try:
         url = f"{FIREBASE_DB_URL.rstrip('/')}/cs_bd_ban_status.json"
         data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="PUT")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="PUT",
+        )
         with urllib.request.urlopen(req, timeout=10):
             pass
     except Exception:
@@ -304,6 +356,7 @@ def _get_session_auth_signature(session_file: str):
             return "auth:" + hashlib.sha256(auth_bytes).hexdigest()
     except Exception:
         pass
+
     try:
         with open(session_file, "rb") as f:
             return "file:" + hashlib.sha256(f.read()).hexdigest()
@@ -340,21 +393,26 @@ def deduplicate_session_files() -> list:
             if af not in seen_abs and os.path.isfile(af):
                 seen_abs.add(af)
                 session_files.append(af)
+
     session_files.sort()
     seen_signatures = set()
     unique_bases = []
+
     for sf in session_files:
         base = os.path.splitext(sf)[0]
         if os.path.getsize(sf) == 0:
             cleanup_session_files(base)
             continue
+
         sig = _get_session_auth_signature(sf)
         if sig and sig in seen_signatures:
             cleanup_session_files(base)
             continue
+
         if sig:
             seen_signatures.add(sig)
         unique_bases.append(base)
+
     return unique_bases
 
 
@@ -391,9 +449,17 @@ async def get_persistent_client(s_path: str, force_reconnect: bool = False) -> T
         old = persistent_clients.pop(abs_base, None)
         if old:
             await safe_disconnect(old)
+
     client = persistent_clients.get(abs_base)
     if client is None:
-        client = TelegramClient(abs_base, API_ID, API_HASH, timeout=15, connection_retries=2, sequential_updates=True)
+        client = TelegramClient(
+            abs_base,
+            API_ID,
+            API_HASH,
+            timeout=15,
+            connection_retries=2,
+            sequential_updates=True,
+        )
         persistent_clients[abs_base] = client
     if not client.is_connected():
         await client.connect()
@@ -418,11 +484,15 @@ def start_worker_thread(coro, chat_id, timeout=600):
             run_async(coro, timeout=timeout)
         except Exception as e:
             err_msg = str(e)
-            safe_text = "⚠️ সেশন ডাটাবেস ব্যস্ত ছিল, আবার চেষ্টা করুন।" if "database is locked" in err_msg.lower() else f"❌ থ্রেড এরর: {err_msg[:300]}"
+            if "database is locked" in err_msg.lower():
+                safe_text = "⚠️ সেশন ডাটাবেস ব্যস্ত ছিল, আবার চেষ্টা করুন।"
+            else:
+                safe_text = f"❌ থ্রেড এরর: {err_msg[:300]}"
             try:
                 bot.send_message(chat_id, safe_text)
             except Exception:
                 pass
+
     threading.Thread(target=runner, daemon=True).start()
 
 
@@ -431,22 +501,28 @@ def parse_tg_link(link: str):
     m_priv = re.match(r"^https?://t\.me/c/(\d+)/(\d+)", link)
     if m_priv:
         return int("-100" + m_priv.group(1)), int(m_priv.group(2))
+
     m_pub = re.match(r"^https?://t\.me/([^/]+)/(\d+)", link)
     if m_pub:
         return m_pub.group(1), int(m_pub.group(2))
+
     m_chat = re.match(r"^https?://t\.me/([^/]+)", link)
     if m_chat:
         return m_chat.group(1), None
+
     if link.startswith("@") and len(link) > 1:
         return link[1:], None
+
     if link.isdigit() or (link.startswith("-100") and link[1:].isdigit()):
         return int(link), None
+
     return None, None
 
 
 def download_telegram_media(message) -> dict:
     caption = (message.caption or "").strip()
     ts = int(time.time() * 1000)
+
     if message.content_type == "photo" and message.photo:
         file_info = bot.get_file(message.photo[-1].file_id)
         data = bot.download_file(file_info.file_path)
@@ -455,6 +531,7 @@ def download_telegram_media(message) -> dict:
         with open(path, "wb") as f:
             f.write(data)
         return {"type": "photo", "file_path": path, "caption": caption, "label": f"📷 ছবি ({os.path.basename(path)})"}
+
     if message.content_type == "video" and message.video:
         file_info = bot.get_file(message.video.file_id)
         data = bot.download_file(file_info.file_path)
@@ -464,6 +541,7 @@ def download_telegram_media(message) -> dict:
         with open(path, "wb") as f:
             f.write(data)
         return {"type": "video", "file_path": path, "caption": caption, "label": f"🎥 ভিডিও ({safe_name})"}
+
     if message.content_type == "document" and message.document:
         file_info = bot.get_file(message.document.file_id)
         data = bot.download_file(file_info.file_path)
@@ -473,6 +551,7 @@ def download_telegram_media(message) -> dict:
         with open(path, "wb") as f:
             f.write(data)
         return {"type": "document", "file_path": path, "caption": caption, "label": f"📎 ফাইল ({safe_name})"}
+
     text = (message.text or "").strip()
     return {"type": "text", "text": text, "caption": "", "label": f"✍️ {text}"}
 
@@ -506,6 +585,7 @@ def build_main_reply_keyboard():
         types.KeyboardButton("🚩 Report"),
         types.KeyboardButton("🔥 Simple Like"),
         types.KeyboardButton("✨ Rare Like"),
+        types.KeyboardButton("🌀 Chaos Emoji (0.0s)"),
         types.KeyboardButton("🚫 ব্যান অল"),
         types.KeyboardButton("🔍 লিংক/আইডি চেক"),
         types.KeyboardButton("❌ বাতিল"),
@@ -515,7 +595,10 @@ def build_main_reply_keyboard():
 
 def build_emoji_picker_markup(emoji_list, prefix):
     markup = types.InlineKeyboardMarkup(row_width=5)
-    buttons = [types.InlineKeyboardButton(e, callback_data=f"{prefix}:{i}") for i, e in enumerate(emoji_list)]
+    buttons = [
+        types.InlineKeyboardButton(emoji, callback_data=f"{prefix}:{idx}")
+        for idx, emoji in enumerate(emoji_list)
+    ]
     markup.add(*buttons)
     markup.add(types.InlineKeyboardButton("⬅️ ফিরে যান", callback_data="back_to_actions"))
     return markup
@@ -535,12 +618,13 @@ def build_link_action_markup():
         types.InlineKeyboardButton("🚩 Report (50-60x)", callback_data="act_report"),
         types.InlineKeyboardButton("🔥 Simple Like", callback_data="open_simple_emojis"),
         types.InlineKeyboardButton("✨ Rare Like", callback_data="open_rare_emojis"),
+        types.InlineKeyboardButton("🌀 Chaos 0.0s Loop", callback_data="act_chaos_loop"),
         types.InlineKeyboardButton("🔍 রিফ্রেশ / ব্যান চেক", callback_data="act_check_target"),
     )
     return markup
 
 
-# ================= অটো-ফিক্স রেস্ট্রিকশন =================
+# ================= অটো-ফিক্স রেস্ট্রিকশন / লিমিট =================
 async def _try_auto_fix_session_for_peer(client: TelegramClient, abs_base: str, peer):
     for k in [k for k in discussion_cache if k[0] == abs_base]:
         discussion_cache.pop(k, None)
@@ -561,18 +645,24 @@ async def auto_fix_all_sessions_restrictions(chat_id: int, target_link: str = No
     if not sessions:
         bot.send_message(chat_id, "⚠️ কোনো .session ফাইল নেই।")
         return
+
     peer, _ = parse_tg_link(target_link) if target_link else (None, None)
     now = time.time()
-    fixed_count = dead_count = cooldown_cleared = 0
+    fixed_count = 0
+    dead_count = 0
+    cooldown_cleared = 0
+
     for s_path in sessions:
         abs_base = os.path.abspath(s_path)
         if abs_base in session_cooldowns and session_cooldowns[abs_base] > now:
             session_cooldowns.pop(abs_base, None)
             cooldown_cleared += 1
+
         lock = get_session_lock(abs_base)
         got = await asyncio.to_thread(lock.acquire, True, 15)
         if not got:
             continue
+
         try:
             client = await get_persistent_client(abs_base, force_reconnect=True)
             if not await client.is_user_authorized():
@@ -591,14 +681,18 @@ async def auto_fix_all_sessions_restrictions(chat_id: int, target_link: str = No
             persistent_clients.pop(abs_base, None)
         finally:
             lock.release()
+
     bot.send_message(
         chat_id,
-        f"🔧 অটো-ফিক্স সম্পন্ন!\n• সচল ও রিসেট: {fixed_count}/{len(sessions)} টি\n• কুলডাউন ক্লিয়ার: {cooldown_cleared} টি\n• স্থায়ী ব্যান/রিভোকড: {dead_count} টি",
+        f"🔧 অটো-ফিক্স সম্পন্ন!\n"
+        f"• সচল ও রিসেট: {fixed_count}/{len(sessions)} টি\n"
+        f"• কুলডাউন ক্লিয়ার: {cooldown_cleared} টি\n"
+        f"• স্থায়ী ব্যান/রিভোকড: {dead_count} টি",
         reply_markup=build_main_reply_keyboard(),
     )
 
 
-# ================= Auto Chat =================
+# ================= Preempt / Force Auto Chat =================
 def stop_auto_chat(admin_id: int) -> bool:
     tasks = auto_chat_tasks.pop(admin_id, None)
     if not tasks:
@@ -612,11 +706,13 @@ async def _resolve_discussion_target(client: TelegramClient, session_key: str, p
     cache_key = (session_key, str(peer), msg_id)
     if cache_key in discussion_cache:
         return discussion_cache[cache_key]
+
     entity = await client.get_entity(peer)
     if not msg_id:
-        res = (entity, None)
-        discussion_cache[cache_key] = res
-        return res
+        result = (entity, None)
+        discussion_cache[cache_key] = result
+        return result
+
     try:
         disc = await client(functions.messages.GetDiscussionMessageRequest(peer=entity, msg_id=msg_id))
         if disc and disc.messages:
@@ -625,31 +721,33 @@ async def _resolve_discussion_target(client: TelegramClient, session_key: str, p
             if disc_peer_id:
                 target_id = int("-100" + str(disc_peer_id)) if getattr(disc_msg.peer_id, "channel_id", None) else disc_peer_id
                 disc_entity = await client.get_entity(target_id)
-                res = (disc_entity, disc_msg.id)
-                discussion_cache[cache_key] = res
-                return res
+                result = (disc_entity, disc_msg.id)
+                discussion_cache[cache_key] = result
+                return result
     except Exception:
         pass
-    res = (entity, msg_id)
-    discussion_cache[cache_key] = res
-    return res
+
+    result = (entity, msg_id)
+    discussion_cache[cache_key] = result
+    return result
 
 
 async def _send_payload_once(client, target_entity, reply_to_id, payload: dict):
     p_type = payload.get("type", "text")
     if p_type == "text":
         txt = payload.get("text", "")
-        return await client.send_message(target_entity, txt, reply_to=reply_to_id) if reply_to_id else await client.send_message(target_entity, txt)
+        if reply_to_id:
+            return await client.send_message(target_entity, txt, reply_to=reply_to_id)
+        return await client.send_message(target_entity, txt)
+
     file_path = payload.get("file_path")
     caption = payload.get("caption", "")
     if not file_path or not os.path.exists(file_path):
         raise FileNotFoundError("MISSING_FILE")
     force_doc = p_type == "document"
-    return (
-        await client.send_file(target_entity, file_path, caption=caption or None, reply_to=reply_to_id, force_document=force_doc)
-        if reply_to_id
-        else await client.send_file(target_entity, file_path, caption=caption or None, force_document=force_doc)
-    )
+    if reply_to_id:
+        return await client.send_file(target_entity, file_path, caption=caption or None, reply_to=reply_to_id, force_document=force_doc)
+    return await client.send_file(target_entity, file_path, caption=caption or None, force_document=force_doc)
 
 
 async def _send_burst_from_session(s_path: str, peer, msg_id, payload: dict, count: int, stop_event: threading.Event):
@@ -658,19 +756,24 @@ async def _send_burst_from_session(s_path: str, peer, msg_id, payload: dict, cou
         return 0, 0, "DEAD"
     if session_cooldowns.get(abs_base, 0) > time.time():
         return 0, 0, "COOLDOWN"
+
     lock = get_session_lock(abs_base)
     acquired = await asyncio.to_thread(lock.acquire, True, 5)
     if not acquired:
         return 0, 0, "BUSY"
-    sent = max_flood = 0
+
+    sent = 0
+    max_flood = 0
     last_err = None
     try:
         client = await get_persistent_client(abs_base)
         if not await client.is_user_authorized():
             dead_sessions.add(abs_base)
             return 0, 0, "UNAUTH"
+
         target_entity, reply_to_id = await _resolve_discussion_target(client, abs_base, peer, msg_id)
         coros = [_send_payload_once(client, target_entity, reply_to_id, payload) for _ in range(count) if not stop_event.is_set()]
+
         if coros:
             results = await asyncio.gather(*coros, return_exceptions=True)
             needs_autofix = False
@@ -688,6 +791,7 @@ async def _send_burst_from_session(s_path: str, peer, msg_id, payload: dict, cou
                     last_err = str(r)
                 else:
                     sent += 1
+
             if needs_autofix and not stop_event.is_set():
                 client = await get_persistent_client(abs_base, force_reconnect=True)
                 await _try_auto_fix_session_for_peer(client, abs_base, peer)
@@ -701,6 +805,7 @@ async def _send_burst_from_session(s_path: str, peer, msg_id, payload: dict, cou
                     session_cooldowns[abs_base] = time.time() + min(fw.seconds, 25)
                 except Exception:
                     session_cooldowns[abs_base] = time.time() + 12
+
     except FloodWaitError as fw:
         max_flood = max(max_flood, fw.seconds)
         session_cooldowns[abs_base] = time.time() + min(fw.seconds, 20)
@@ -712,6 +817,7 @@ async def _send_burst_from_session(s_path: str, peer, msg_id, payload: dict, cou
         persistent_clients.pop(abs_base, None)
     finally:
         lock.release()
+
     return sent, max_flood, last_err
 
 
@@ -719,11 +825,13 @@ async def _broadcast_burst_all_sessions(sessions, peer, msg_id, payload: dict, s
     is_media = payload.get("type", "text") != "text"
     target_burst = speed_cfg["media_burst"] if is_media else speed_cfg["burst"]
     per_session_burst = max(1, (target_burst + len(sessions) - 1) // len(sessions))
+
     results = await asyncio.gather(
         *[_send_burst_from_session(s_path, peer, msg_id, payload, per_session_burst, stop_event) for s_path in sessions],
         return_exceptions=True,
     )
-    total_sent = max_flood = 0
+    total_sent = 0
+    max_flood = 0
     last_err = None
     for res in results:
         if isinstance(res, tuple):
@@ -739,9 +847,11 @@ def start_multi_auto_chat_loops(admin_id: int, chat_id: int, targets_and_payload
     preempted = stop_auto_chat(admin_id)
     discussion_cache.clear()
     session_cooldowns.clear()
+
     mode_key = speed_mode if speed_mode in SPEED_MODES else get_speed_mode(admin_id)
     admin_speed_modes[admin_id] = mode_key
     speed_cfg = SPEED_MODES[mode_key]
+
     sessions = get_session_paths()
     if not sessions:
         bot.send_message(chat_id, "⚠️ কোনো .session ফাইল নেই। আগে অ্যাকাউন্ট লগইন করুন।")
@@ -749,9 +859,10 @@ def start_multi_auto_chat_loops(admin_id: int, chat_id: int, targets_and_payload
 
     task_list = []
     auto_chat_tasks[admin_id] = task_list
+
     session_names = ", ".join(f"{os.path.basename(p)}.session" for p in sessions)
     mode_label = "১ লিংক মোড" if len(targets_and_payloads) == 1 else f"{len(targets_and_payloads)} লিংক মোড"
-    lines = [
+    summary_lines = [
         ("⚡ আগের কাজ অফ করে নতুন Auto Chat শুরু হয়েছে!" if preempted else "⚡ নতুন Auto Chat শুরু হয়েছে!"),
         f"• মোড: {mode_label} | স্পিড: {speed_cfg['label']} (delay {speed_cfg['delay']}s)",
         f"• ইউনিক অ্যাকাউন্ট ({len(sessions)} টি): {session_names}",
@@ -759,8 +870,8 @@ def start_multi_auto_chat_loops(admin_id: int, chat_id: int, targets_and_payload
     for i, (t_link, p_data) in enumerate(targets_and_payloads, start=1):
         record_link(admin_id, t_link)
         cap_txt = f" | ক্যাপশন: {p_data.get('caption')}" if p_data.get("caption") else ""
-        lines.append(f"• টার্গেট {i}: {t_link} → {p_data.get('label', 'payload')}{cap_txt}")
-    bot.send_message(chat_id, "\n".join(lines), reply_markup=build_main_reply_keyboard())
+        summary_lines.append(f"• টার্গেট {i}: {t_link} → {p_data.get('label', 'payload')}{cap_txt}")
+    bot.send_message(chat_id, "\n".join(summary_lines), reply_markup=build_main_reply_keyboard())
 
     for idx, (target_link, payload) in enumerate(targets_and_payloads, start=1):
         peer, msg_id = parse_tg_link(target_link)
@@ -772,7 +883,8 @@ def start_multi_auto_chat_loops(admin_id: int, chat_id: int, targets_and_payload
 
         def make_worker(t_info, p, m_id, p_data, t_link, t_num, cfg):
             def worker():
-                sent_count = consecutive_errors = 0
+                sent_count = 0
+                consecutive_errors = 0
                 while not t_info["stop_event"].is_set():
                     current_sessions = get_session_paths()
                     if not current_sessions:
@@ -784,6 +896,7 @@ def start_multi_auto_chat_loops(admin_id: int, chat_id: int, targets_and_payload
                         )
                     except Exception as e:
                         sent_now, max_flood, last_err = 0, 0, str(e)
+
                     if sent_now > 0:
                         sent_count += sent_now
                         t_info["sent"] = sent_count
@@ -810,8 +923,9 @@ def start_multi_auto_chat_loops(admin_id: int, chat_id: int, targets_and_payload
 async def check_all_accounts_ban_status(chat_id: int):
     sessions = get_session_paths()
     if not sessions:
-        bot.send_message(chat_id, "⚠️ কোনো .session ফাইল পাওয়া যায়নি। আগে অ্যাকাউন্ট লগইন করুন।")
+        bot.send_message(chat_id, "⚠️ কোনো .session ফাইল পাওয়া যায়নি।")
         return
+
     banned_list, active_list = [], []
     for s_path in sessions:
         s_name = os.path.basename(s_path)
@@ -840,11 +954,7 @@ async def check_all_accounts_ban_status(chat_id: int):
                 dead_sessions.add(abs_base)
                 banned_list.append(f"{s_name}.session (Session Revoked / Banned)")
             except Exception as e:
-                err_txt = str(e)
-                if "banned" in err_txt.lower() or "deactivated" in err_txt.lower():
-                    banned_list.append(f"{s_name}.session ({err_txt})")
-                else:
-                    active_list.append(f"{s_name}.session (সতর্কতা: {err_txt})")
+                active_list.append(f"{s_name}.session (সতর্কতা: {e})")
             finally:
                 await safe_disconnect(client)
         await asyncio.sleep(0.2)
@@ -861,15 +971,14 @@ async def check_all_accounts_ban_status(chat_id: int):
     lines = [
         "📊 CS_BD অ্যাকাউন্ট রিফ্রেশ ও ব্যান রিপোর্ট",
         f"• মোট ইউনিক অ্যাকাউন্ট: {len(sessions)} টি",
-        f"• 🔴 Red Limit (ব্যান হয়েছে): {len(banned_list)} টি",
-        f"• 🔵 Blue Limit (ব্যান হয়নি / সচল): {len(active_list)} টি\n",
+        f"• 🔴 Red Limit (ব্যান): {len(banned_list)} টি",
+        f"• 🔵 Blue Limit (সচল): {len(active_list)} টি\n",
     ]
     if banned_list:
-        lines.append("🚨 ব্যান হওয়া অ্যাকাউন্ট নোটিশ:")
+        lines.append("🚨 ব্যান হওয়া অ্যাকাউন্ট:")
         lines.extend(f"  └ ❌ {x}" for x in banned_list)
-        lines.append("")
     if active_list:
-        lines.append("✅ সচল অ্যাকাউন্টসমূহ:")
+        lines.append("✅ সচল অ্যাকাউন্ট:")
         lines.extend(f"  └ 🔵 {x}" for x in active_list)
     bot.send_message(chat_id, "\n".join(lines), reply_markup=build_main_reply_keyboard())
 
@@ -877,13 +986,12 @@ async def check_all_accounts_ban_status(chat_id: int):
 async def check_target_link_or_id(target_input: str, chat_id: int):
     sessions = get_session_paths()
     if not sessions:
-        bot.send_message(chat_id, "⚠️ চেক করার জন্য অন্তত একটি সচল .session অ্যাকাউন্ট লাগবে।")
+        bot.send_message(chat_id, "⚠️ কোনো সচল .session নেই।")
         return
     peer, _ = parse_tg_link(target_input)
     if peer is None:
-        bot.send_message(chat_id, "❌ সঠিক টেলিগ্রাম লিংক, @username বা আইডি দিন।")
+        bot.send_message(chat_id, "❌ সঠিক লিংক/আইডি দিন।")
         return
-    checked = False
     for s_path in sessions:
         lock = get_session_lock(os.path.abspath(s_path))
         with lock:
@@ -892,28 +1000,19 @@ async def check_target_link_or_id(target_input: str, chat_id: int):
                 await client.connect()
                 if not await client.is_user_authorized():
                     continue
-                checked = True
                 entity = await client.get_entity(peer)
                 title = getattr(entity, "title", None) or getattr(entity, "first_name", "Unknown")
                 username = getattr(entity, "username", None)
                 is_deleted = getattr(entity, "deleted", False)
-                is_restricted = getattr(entity, "restricted", False)
                 if is_deleted:
-                    bot.send_message(chat_id, f"🔴 নোটিশ: এই অ্যাকাউন্ট/আইডিটি ব্যান বা ডিলিট হয়ে গেছে!\n• টার্গেট: {target_input}")
+                    bot.send_message(chat_id, f"🔴 ব্যান/ডিলিট: {target_input}")
                 else:
-                    uname_text = f"@{username}" if username else "নেই"
-                    status_flag = "⚠️ Restricted" if is_restricted else "🔵 সচল আছে (Active)"
-                    bot.send_message(chat_id, f"🔄 রিফ্রেশ রেজাল্ট:\n• নাম: {title}\n• ইউজারনেম: {uname_text}\n• আইডি: {entity.id}\n• স্ট্যাটাস: {status_flag}")
-                break
-            except Exception as e:
-                err_str = str(e)
-                if any(k in err_str.lower() for k in ("cannot find any entity", "no user has", "username not occupied", "banned", "channel_private")):
-                    bot.send_message(chat_id, f"🔴 নোটিশ: এই অ্যাকাউন্ট/লিংকটি ব্যান হয়েছে বা পাওয়া যাচ্ছে না!\n• টার্গেট: {target_input}\n• বিবরণ: {err_str}")
-                    break
+                    bot.send_message(chat_id, f"🔄 নাম: {title} | @{username or 'নেই'} | ID: {entity.id}")
+                return
+            except Exception:
+                continue
             finally:
                 await safe_disconnect(client)
-    if not checked:
-        bot.send_message(chat_id, "⚠️ কোনো সচল সেশন পাওয়া যায়নি যা দিয়ে লিংকটি রিফ্রেশ করা যাবে।")
 
 
 # ================= রিয়েল OTP লগইন =================
@@ -921,7 +1020,7 @@ async def send_real_otp(chat_id: int, admin_id: int, raw_phone: str):
     phone = normalize_phone(raw_phone)
     if not phone:
         login_states.pop(admin_id, None)
-        bot.send_message(chat_id, "❌ ভুল ফোন নম্বর! কান্ট্রি কোডসহ সঠিক নম্বর দিন।")
+        bot.send_message(chat_id, "❌ ভুল ফোন নম্বর!")
         return
     session_path = get_next_session_path()
     session_name = os.path.basename(session_path)
@@ -930,13 +1029,6 @@ async def send_real_otp(chat_id: int, admin_id: int, raw_phone: str):
         client = TelegramClient(session_path, API_ID, API_HASH, timeout=20, connection_retries=2)
         try:
             await client.connect()
-            if await client.is_user_authorized():
-                me = await client.get_me()
-                await safe_disconnect(client)
-                login_states.pop(admin_id, None)
-                deduplicate_session_files()
-                bot.send_message(chat_id, f"✅ অ্যাকাউন্টটি ইতিমধ্যে সংরক্ষিত আছে: {me.first_name} ({session_name}.session)")
-                return
             sent = await client.send_code_request(phone)
             login_states[admin_id] = {
                 "step": "awaiting_code",
@@ -946,22 +1038,12 @@ async def send_real_otp(chat_id: int, admin_id: int, raw_phone: str):
                 "phone_code_hash": sent.phone_code_hash,
                 "client": client,
             }
-            bot.send_message(chat_id, f"📲 {phone} নম্বরে OTP পাঠানো হয়েছে! কোডটি পাঠান:")
-        except PhoneNumberInvalidError:
-            await safe_disconnect(client)
-            cleanup_session_files(session_path)
-            login_states.pop(admin_id, None)
-            bot.send_message(chat_id, "❌ এই নম্বরটি টেলিগ্রাম বৈধ হিসেবে গ্রহণ করেনি।")
-        except FloodWaitError as fw:
-            await safe_disconnect(client)
-            cleanup_session_files(session_path)
-            login_states.pop(admin_id, None)
-            bot.send_message(chat_id, f"⏳ FloodWait এসেছে। {fw.seconds} সেকেন্ড পর চেষ্টা করুন।")
+            bot.send_message(chat_id, f"📲 {phone} নম্বরে OTP পাঠানো হয়েছে! কোড পাঠান:")
         except Exception as e:
             await safe_disconnect(client)
             cleanup_session_files(session_path)
             login_states.pop(admin_id, None)
-            bot.send_message(chat_id, f"❌ OTP পাঠাতে সমস্যা হয়েছে: {e}")
+            bot.send_message(chat_id, f"❌ OTP এরর: {e}")
 
 
 async def verify_real_otp(chat_id: int, admin_id: int, code_text: str):
@@ -972,9 +1054,6 @@ async def verify_real_otp(chat_id: int, admin_id: int, code_text: str):
         state["client"], state["phone"], state["phone_code_hash"], state["session_name"], state["session_path"]
     )
     clean_code = re.sub(r"\D", "", code_text)
-    if not clean_code:
-        bot.send_message(chat_id, "⚠️ দয়া করে শুধুমাত্র সংখ্যায় আসা OTP কোডটি পাঠান।")
-        return
     lock = get_session_lock(os.path.abspath(session_path))
     with lock:
         try:
@@ -983,15 +1062,15 @@ async def verify_real_otp(chat_id: int, admin_id: int, code_text: str):
             await safe_disconnect(client)
             login_states.pop(admin_id, None)
             deduplicate_session_files()
-            bot.send_message(chat_id, f"🎉 CS_BD অ্যাকাউন্ট সফলভাবে যুক্ত হয়েছে!\n• নাম: {me.first_name}\n• ফাইল: {session_name}.session")
+            bot.send_message(chat_id, f"🎉 যুক্ত হয়েছে: {me.first_name} ({session_name}.session)")
         except SessionPasswordNeededError:
             state["step"] = "awaiting_2fa"
-            bot.send_message(chat_id, "🔐 2FA পাসওয়ার্ডটি পাঠান:")
+            bot.send_message(chat_id, "🔐 2FA পাসওয়ার্ড পাঠান:")
         except Exception as e:
             await safe_disconnect(client)
             cleanup_session_files(session_path)
             login_states.pop(admin_id, None)
-            bot.send_message(chat_id, f"❌ কোড ভেরিফাই করতে সমস্যা হয়েছে: {e}")
+            bot.send_message(chat_id, f"❌ ভেরিফাই এরর: {e}")
 
 
 async def verify_2fa_password(chat_id: int, admin_id: int, password: str):
@@ -1007,94 +1086,224 @@ async def verify_2fa_password(chat_id: int, admin_id: int, password: str):
             await safe_disconnect(client)
             login_states.pop(admin_id, None)
             deduplicate_session_files()
-            bot.send_message(chat_id, f"🎉 2FA সহ CS_BD অ্যাকাউন্ট যুক্ত সম্পন্ন!\n• নাম: {me.first_name}\n• ফাইল: {session_name}.session")
+            bot.send_message(chat_id, f"🎉 2FA সহ যুক্ত: {me.first_name} ({session_name}.session)")
         except Exception as e:
             await safe_disconnect(client)
             cleanup_session_files(session_path)
             login_states.pop(admin_id, None)
-            bot.send_message(chat_id, f"❌ 2FA পাসওয়ার্ডে সমস্যা হয়েছে: {e}")
+            bot.send_message(chat_id, f"❌ 2FA এরর: {e}")
 
 
 async def cancel_login_flow(admin_id: int):
     state = login_states.pop(admin_id, None)
     if not state:
         return
-    client = state.get("client")
-    session_path = state.get("session_path")
-    lock = get_session_lock(os.path.abspath(session_path)) if session_path else None
-    if lock:
-        with lock:
-            await safe_disconnect(client)
-            cleanup_session_files(session_path)
-    else:
-        await safe_disconnect(client)
-        if session_path:
-            cleanup_session_files(session_path)
+    await safe_disconnect(state.get("client"))
+    if state.get("session_path"):
+        cleanup_session_files(state["session_path"])
 
 
-# ================= ভিউ / লাইক / রিপোর্ট ৫০-৬০x =================
+# ================= ভিউ (চ্যানেল পোস্ট রোটেশনসহ) / লাইক / 0.0s Chaos Loop =================
 async def do_view_action(link: str, chat_id: int):
     sessions = get_session_paths()
-    if not sessions:
-        bot.send_message(chat_id, "⚠️ কোনো .session ফাইল নেই।")
-        return
     peer, msg_id = parse_tg_link(link)
-    if not peer or not msg_id:
-        bot.send_message(chat_id, "❌ পোস্ট লিংক সঠিক নয়।")
+    if not sessions or peer is None:
+        bot.send_message(chat_id, "❌ লিংক বা সেশন সঠিক নয়।")
         return
-    success = 0
+
+    # নির্দিষ্ট পোস্টের লিংক হলে আগের মতোই একবারে ভিউ
+    if msg_id:
+        success = 0
+        for s_path in sessions:
+            lock = get_session_lock(os.path.abspath(s_path))
+            with lock:
+                client = TelegramClient(s_path, API_ID, API_HASH, timeout=20, connection_retries=2)
+                try:
+                    await client.connect()
+                    if await client.is_user_authorized():
+                        entity = await client.get_entity(peer)
+                        await client(functions.messages.GetMessagesViewsRequest(peer=entity, id=[msg_id], increment=True))
+                        success += 1
+                finally:
+                    await safe_disconnect(client)
+        bot.send_message(chat_id, f"👁️ ভিউ সম্পন্ন: {success}/{len(sessions)}")
+        return
+
+    # চ্যানেলের লিংক হলে সাম্প্রতিক পোস্টগুলো ঘুরে ঘুরে চেক করে ভিউ বাড়ানো
+    post_ids = []
     for s_path in sessions:
-        s_name = os.path.basename(s_path)
         lock = get_session_lock(os.path.abspath(s_path))
         with lock:
             client = TelegramClient(s_path, API_ID, API_HASH, timeout=20, connection_retries=2)
             try:
                 await client.connect()
-                if not await client.is_user_authorized():
-                    continue
-                entity = await client.get_entity(peer)
-                await client(functions.messages.GetMessagesViewsRequest(peer=entity, id=[msg_id], increment=True))
-                success += 1
-            except FloodWaitError as fw:
-                bot.send_message(chat_id, f"⏳ {s_name}.session FloodWait ({fw.seconds}s)।")
-            except Exception as e:
-                bot.send_message(chat_id, f"❌ {s_name}.session ভিউ এরর: {e}")
+                if await client.is_user_authorized():
+                    entity = await client.get_entity(peer)
+                    msgs = await client.get_messages(entity, limit=25)
+                    post_ids = [m.id for m in msgs if getattr(m, "id", None)]
+                    if post_ids:
+                        break
+            except Exception:
+                continue
             finally:
                 await safe_disconnect(client)
-        await asyncio.sleep(0.3)
-    bot.send_message(chat_id, f"👁️ ভিউ সম্পন্ন: {success}/{len(sessions)} অ্যাকাউন্ট থেকে।")
+
+    if not post_ids:
+        bot.send_message(chat_id, "❌ চ্যানেলের কোনো পোস্ট খুঁজে পাওয়া যায়নি।")
+        return
+
+    total_views = 0
+    rounds = min(len(post_ids), 12)
+    for idx in range(rounds):
+        target_msg_id = post_ids[idx % len(post_ids)]
+        for s_path in sessions:
+            lock = get_session_lock(os.path.abspath(s_path))
+            with lock:
+                client = TelegramClient(s_path, API_ID, API_HASH, timeout=20, connection_retries=2)
+                try:
+                    await client.connect()
+                    if await client.is_user_authorized():
+                        entity = await client.get_entity(peer)
+                        await client(functions.messages.GetMessagesViewsRequest(peer=entity, id=[target_msg_id], increment=True))
+                        total_views += 1
+                except Exception:
+                    pass
+                finally:
+                    await safe_disconnect(client)
+        await asyncio.sleep(0.15)
+
+    bot.send_message(
+        chat_id,
+        f"👁️ চ্যানেল রোটেশন ভিউ সম্পন্ন!\n"
+        f"• চেক করা পোস্ট: {rounds} টি (IDs: {', '.join(map(str, post_ids[:rounds]))})\n"
+        f"• মোট ভিউ হিট: {total_views}",
+        reply_markup=build_main_reply_keyboard(),
+    )
 
 
 async def do_like_action(link: str, emoji: str, chat_id: int):
     sessions = get_session_paths()
-    if not sessions:
-        bot.send_message(chat_id, "⚠️ কোনো .session ফাইল নেই।")
-        return
     peer, msg_id = parse_tg_link(link)
-    if not peer or not msg_id:
-        bot.send_message(chat_id, "❌ পোস্ট লিংক সঠিক নয়।")
+    if not sessions or not peer or not msg_id:
+        bot.send_message(chat_id, "❌ লিংক বা সেশন সঠিক নয়।")
         return
     success = 0
     for s_path in sessions:
-        s_name = os.path.basename(s_path)
         lock = get_session_lock(os.path.abspath(s_path))
         with lock:
             client = TelegramClient(s_path, API_ID, API_HASH, timeout=20, connection_retries=2)
             try:
                 await client.connect()
-                if not await client.is_user_authorized():
-                    continue
-                entity = await client.get_entity(peer)
-                await client(functions.messages.SendReactionRequest(peer=entity, msg_id=msg_id, reaction=[tl_types.ReactionEmoji(emoticon=emoji)]))
-                success += 1
-            except FloodWaitError as fw:
-                bot.send_message(chat_id, f"⏳ {s_name}.session FloodWait ({fw.seconds}s)।")
-            except Exception as e:
-                bot.send_message(chat_id, f"❌ {s_name}.session লাইক এরর: {e}")
+                if await client.is_user_authorized():
+                    entity = await client.get_entity(peer)
+                    await client(functions.messages.SendReactionRequest(peer=entity, msg_id=msg_id, reaction=[tl_types.ReactionEmoji(emoticon=emoji)]))
+                    success += 1
             finally:
                 await safe_disconnect(client)
-        await asyncio.sleep(0.3)
-    bot.send_message(chat_id, f"{emoji} রিঅ্যাকশন সম্পন্ন: {success}/{len(sessions)} অ্যাকাউন্ট থেকে।")
+    bot.send_message(chat_id, f"{emoji} রিঅ্যাকশন সম্পন্ন: {success}/{len(sessions)}")
+
+
+async def _apply_reaction_all_sessions(sessions, peer, msg_id: int, emoji: str) -> int:
+    ok = 0
+    for s_path in sessions:
+        abs_base = os.path.abspath(s_path)
+        if abs_base in dead_sessions:
+            continue
+        lock = get_session_lock(abs_base)
+        got = await asyncio.to_thread(lock.acquire, True, 5)
+        if not got:
+            continue
+        try:
+            client = await get_persistent_client(abs_base)
+            if not await client.is_user_authorized():
+                dead_sessions.add(abs_base)
+                continue
+            entity = await client.get_entity(peer)
+            await client(
+                functions.messages.SendReactionRequest(
+                    peer=entity,
+                    msg_id=msg_id,
+                    reaction=[tl_types.ReactionEmoji(emoticon=emoji)],
+                )
+            )
+            ok += 1
+        except FloodWaitError as fw:
+            session_cooldowns[abs_base] = time.time() + min(fw.seconds, 10)
+        except (UserDeactivatedBanError, AuthKeyUnregisteredError):
+            dead_sessions.add(abs_base)
+        except Exception:
+            persistent_clients.pop(abs_base, None)
+        finally:
+            lock.release()
+    return ok
+
+
+def start_chaos_emoji_loop(admin_id: int, chat_id: int, link: str):
+    peer, msg_id = parse_tg_link(link)
+    if peer is None or not msg_id:
+        bot.send_message(chat_id, "❌ সঠিক পোস্ট লিংক দিন (যেমন `https://t.me/channel/123`)।", parse_mode="Markdown")
+        return
+
+    sessions = get_session_paths()
+    if not sessions:
+        bot.send_message(chat_id, "⚠️ কোনো .session ফাইল নেই। আগে অ্যাকাউন্ট লগইন করুন।")
+        return
+
+    stop_chaos_react(admin_id)
+    record_link(admin_id, link)
+
+    stop_event = threading.Event()
+    task_info = {"stop_event": stop_event, "target": link, "cycles": 0}
+    chaos_react_tasks[admin_id] = task_info
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("⏹️ Stop Chaos Loop", callback_data="act_stop_chaos"))
+    bot.send_message(
+        chat_id,
+        f"🌀 Chaos Emoji Auto-Loop শুরু হয়েছে!\n"
+        f"• টার্গেট: {link}\n"
+        f"• ডিলে: 0.0s (বট রান থাকা পর্যন্ত চলবে)\n"
+        f"• ইমোজি পুল: {len(CHAOS_EMOJIS)} টি আউল-ফাউল ইমোজি",
+        reply_markup=markup,
+    )
+
+    def worker():
+        idx = 0
+        consecutive_zero = 0
+        while not stop_event.is_set():
+            current_sessions = get_session_paths()
+            if not current_sessions:
+                break
+            emoji = CHAOS_EMOJIS[idx % len(CHAOS_EMOJIS)]
+            idx += 1
+            try:
+                ok = run_async(_apply_reaction_all_sessions(current_sessions, peer, msg_id, emoji), timeout=60)
+            except Exception:
+                ok = 0
+
+            if ok > 0:
+                task_info["cycles"] += ok
+                consecutive_zero = 0
+            else:
+                consecutive_zero += 1
+                if consecutive_zero >= 25:
+                    stop_event.wait(1.0)
+                    consecutive_zero = 0
+            # 0.0 সেকেন্ড ডিলে (বট বন্ধ বা Stop না করা পর্যন্ত ঘুরতে থাকবে)
+
+        chaos_react_tasks.pop(admin_id, None)
+        try:
+            bot.send_message(
+                chat_id,
+                f"⏹️ Chaos Emoji Loop বন্ধ হয়েছে ({link}) — মোট রিঅ্যাক্ট হিট: {task_info['cycles']}",
+                reply_markup=build_main_reply_keyboard(),
+            )
+        except Exception:
+            pass
+
+    th = threading.Thread(target=worker, daemon=True)
+    task_info["thread"] = th
+    th.start()
 
 
 def _build_report_text(profile_name: str, index: int) -> str:
@@ -1109,6 +1318,7 @@ async def _report_single_account(s_path: str, peer, msg_id, profile_name: str, r
     target_reports = random.randint(REPORTS_MIN_PER_ACCOUNT, REPORTS_MAX_PER_ACCOUNT)
     sent_ok = 0
     note = None
+
     reason_map = {
         "spam": tl_types.InputReportReasonSpam(),
         "violence": tl_types.InputReportReasonViolence(),
@@ -1117,15 +1327,18 @@ async def _report_single_account(s_path: str, peer, msg_id, profile_name: str, r
         "other": tl_types.InputReportReasonOther(),
     }
     reason_obj = reason_map.get(reason_type, tl_types.InputReportReasonFake())
+
     got = await asyncio.to_thread(lock.acquire, True, 30)
     if not got:
         return 0, f"{s_name}: LOCKED"
+
     client = TelegramClient(abs_base, API_ID, API_HASH, timeout=20, connection_retries=2)
     try:
         await client.connect()
         if not await client.is_user_authorized():
             return 0, f"{s_name}: UNAUTH"
         entity = await client.get_entity(peer)
+
         for i in range(1, target_reports + 1):
             report_txt = _build_report_text(profile_name, i)
             try:
@@ -1148,6 +1361,7 @@ async def _report_single_account(s_path: str, peer, msg_id, profile_name: str, r
     finally:
         await safe_disconnect(client)
         lock.release()
+
     return sent_ok, note
 
 
@@ -1158,17 +1372,23 @@ async def do_report_action(link: str, chat_id: int):
         return
     peer, msg_id = parse_tg_link(link)
     if not peer:
-        bot.send_message(chat_id, "❌ গ্রুপ/চ্যানেল/ইউজার লিংক সঠিক নয়।")
+        bot.send_message(chat_id, "❌ লিংক সঠিক নয়।")
         return
+
     bot.send_message(chat_id, f"🚩 {len(sessions)} টি অ্যাকাউন্ট থেকে ৫০-৬০x রিয়েল রিপোর্ট শুরু হচ্ছে...\n• টার্গেট: {link}")
-    used_names, coroutines = [], []
+
+    used_names = []
+    coroutines = []
     for idx, s_path in enumerate(sessions):
         prof_name, reason_type = REPORT_PROFILES[idx % len(REPORT_PROFILES)]
         used_names.append(prof_name)
         coroutines.append(_report_single_account(s_path, peer, msg_id, prof_name, reason_type))
+
     results = await asyncio.gather(*coroutines, return_exceptions=True)
+
     total_sent = 0
-    summary_parts, notes = [], []
+    summary_parts = []
+    notes = []
     for s, prof_name, r in zip(sessions, used_names, results):
         s_name = os.path.basename(s)
         if isinstance(r, tuple):
@@ -1179,6 +1399,7 @@ async def do_report_action(link: str, chat_id: int):
                 notes.append(note)
         else:
             summary_parts.append(f"{s_name}: err")
+
     append_report_log({
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "target": link,
@@ -1186,6 +1407,7 @@ async def do_report_action(link: str, chat_id: int):
         "names": list(dict.fromkeys(used_names)),
         "details": summary_parts,
     })
+
     msg = f"✅ রিপোর্ট ব্লাস্ট সম্পন্ন!\n• মোট রিপোর্ট: {total_sent}\n• " + " | ".join(summary_parts)
     if notes:
         msg += "\n• নোট: " + " | ".join(notes[:5])
@@ -1197,39 +1419,47 @@ def send_report_check_message(chat_id: int):
     if not logs:
         bot.send_message(chat_id, "📊 এখনো কোনো রিপোর্ট লগ নেই।", reply_markup=build_main_reply_keyboard())
         return
+    recent = logs[-5:][::-1]
     lines = ["📊 CS_BD সর্বশেষ রিপোর্ট চেক:"]
-    for item in logs[-5:][::-1]:
-        lines.append(f"• [{item.get('time')}] {item.get('target')}\n  └ মোট: {item.get('total_reports')} | নামসমূহ: {', '.join(item.get('names', []))}")
+    for item in recent:
+        names_str = ", ".join(item.get("names", []))
+        lines.append(
+            f"• [{item.get('time')}] {item.get('target')}\n"
+            f"  └ মোট: {item.get('total_reports')} | নামসমূহ: {names_str}"
+        )
     bot.send_message(chat_id, "\n".join(lines), reply_markup=build_main_reply_keyboard())
 
 
-# ================= স্টার্ট অ্যানিমেশন ও হ্যান্ডলার =================
+# ================= স্টার্ট অ্যানিমেশন ও কমান্ড =================
 def play_start_animation(message):
     sessions = get_session_paths()
     speed_label = SPEED_MODES[get_speed_mode(message.from_user.id)]["label"]
     msg = bot.reply_to(message, "⚡ CS_BD Booting... [■□□□□]")
-    for frame in [
+    frames = [
         "🔥 Loading Sessions & Anti-Dup... [■■□□□]",
         "🛡️ Enabling Auto-Fix & Burst Engine... [■■■□□]",
         "🚀 Mounting Bot Host & Report Radar... [■■■■□]",
-    ]:
+    ]
+    for frame in frames:
         time.sleep(0.35)
         try:
             bot.edit_message_text(frame, message.chat.id, msg.message_id)
         except Exception:
             pass
     time.sleep(0.25)
+    final_text = (
+        "⚡ CS_BD কন্ট্রোল বট রেডি! [■■■■■]\n"
+        f"• সংরক্ষিত ইউনিক অ্যাকাউন্ট: {len(sessions)} টি\n"
+        f"• বর্তমান স্পিড: {speed_label}\n"
+        "• Auto Chat: Text / Photo / Video / File\n"
+        "• Chaos Emoji: 0.0s Auto-Rotate Loop\n"
+        "• Bot Host: .py / .zip আপলোড করে হোস্ট করুন"
+    )
     try:
-        bot.edit_message_text(
-            "⚡ CS_BD কন্ট্রোল বট রেডি! [■■■■■]\n"
-            f"• সংরক্ষিত ইউনিক অ্যাকাউন্ট: {len(sessions)} টি\n"
-            f"• বর্তমান স্পিড: {speed_label}",
-            message.chat.id,
-            msg.message_id,
-        )
+        bot.edit_message_text(final_text, message.chat.id, msg.message_id)
     except Exception:
         pass
-    bot.send_message(message.chat.id, "কন্ট্রোল প্যানেল 👇", reply_markup=build_main_reply_keyboard())
+    bot.send_message(message.chat.id, "কন্ট্রোল প্যানেল ওপেন হয়েছে 👇", reply_markup=build_main_reply_keyboard())
 
 
 @bot.message_handler(commands=["start"])
@@ -1251,8 +1481,25 @@ def cmd_host(message):
 def cmd_stop(message):
     if message.from_user.id != ADMIN_ID:
         return
-    stopped = stop_auto_chat(message.from_user.id)
-    bot.reply_to(message, "⏹️ সব Auto Chat লুপ বন্ধ করা হয়েছে।" if stopped else "ℹ️ বর্তমানে কোনো Auto Chat চালু নেই।", reply_markup=build_main_reply_keyboard())
+    stopped_chat = stop_auto_chat(message.from_user.id)
+    stopped_chaos = stop_chaos_react(message.from_user.id)
+    if stopped_chat or stopped_chaos:
+        txt = "⏹️ সব Auto Chat ও Chaos Emoji লুপ বন্ধ করা হয়েছে।"
+    else:
+        txt = "ℹ️ কোনো Auto Chat বা Chaos লুপ চালু নেই।"
+    bot.reply_to(message, txt, reply_markup=build_main_reply_keyboard())
+
+
+@bot.message_handler(commands=["chaos"])
+def cmd_chaos(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) >= 2:
+        start_chaos_emoji_loop(message.from_user.id, message.chat.id, parts[1].strip())
+    else:
+        login_states[message.from_user.id] = {"step": "awaiting_chaos_link"}
+        bot.reply_to(message, "🌀 যে পোস্টে 0.0s ইমোজি রোটেশন চালাবেন সেটির লিংক পাঠান:")
 
 
 @bot.message_handler(commands=["clearlinks", "deletealllinks"])
@@ -1260,7 +1507,7 @@ def cmd_clear_links(message):
     if message.from_user.id != ADMIN_ID:
         return
     removed = clear_all_links(message.from_user.id)
-    bot.reply_to(message, "🗑️ সব লিংক ডিলিট সম্পন্ন!" if removed > 0 else "ℹ️ ডিলিট করার মতো কোনো লিংক সেভ নেই।", reply_markup=build_main_reply_keyboard())
+    bot.reply_to(message, "🗑️ সব লিংক ডিলিট সম্পন্ন!" if removed > 0 else "ℹ️ কোনো লিংক নেই।", reply_markup=build_main_reply_keyboard())
 
 
 @bot.message_handler(commands=["cancel"])
@@ -1269,7 +1516,7 @@ def cmd_cancel(message):
         return
     login_states.pop(message.from_user.id, None)
     start_worker_thread(cancel_login_flow(message.from_user.id), message.chat.id)
-    bot.reply_to(message, "🛑 চলমান প্রসেস বাতিল করা হয়েছে।", reply_markup=build_main_reply_keyboard())
+    bot.reply_to(message, "🛑 বাতিল করা হয়েছে।", reply_markup=build_main_reply_keyboard())
 
 
 @bot.message_handler(commands=["login"])
@@ -1279,9 +1526,8 @@ def cmd_login(message):
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
         login_states[message.from_user.id] = {"step": "awaiting_phone"}
-        bot.reply_to(message, "📱 কান্ট্রি কোডসহ ফোন নম্বর পাঠান (যেমন: +88017XXXXXXXX):")
+        bot.reply_to(message, "📱 ফোন নম্বর পাঠান (যেমন +88017XXXXXXXX):")
         return
-    bot.reply_to(message, f"⏳ {parts[1].strip()} নম্বরে OTP পাঠানো হচ্ছে...")
     start_worker_thread(send_real_otp(message.chat.id, message.from_user.id, parts[1].strip()), message.chat.id)
 
 
@@ -1289,7 +1535,6 @@ def cmd_login(message):
 def cmd_banall(message):
     if message.from_user.id != ADMIN_ID:
         return
-    bot.reply_to(message, "🔄 সব অ্যাকাউন্ট রিফ্রেশ করে ব্যান স্ট্যাটাস চেক করা হচ্ছে...")
     start_worker_thread(check_all_accounts_ban_status(message.chat.id), message.chat.id)
 
 
@@ -1298,10 +1543,8 @@ def cmd_view(message):
     if message.from_user.id != ADMIN_ID:
         return
     parts = message.text.split(maxsplit=1)
-    if len(parts) < 2:
-        bot.reply_to(message, "ব্যবহার: /view https://t.me/channel/123")
-        return
-    start_worker_thread(do_view_action(parts[1].strip(), message.chat.id), message.chat.id)
+    if len(parts) >= 2:
+        start_worker_thread(do_view_action(parts[1].strip(), message.chat.id), message.chat.id)
 
 
 @bot.message_handler(commands=["like"])
@@ -1309,10 +1552,8 @@ def cmd_like(message):
     if message.from_user.id != ADMIN_ID:
         return
     parts = message.text.split()
-    if len(parts) < 2:
-        bot.reply_to(message, "ব্যবহার: /like https://t.me/channel/123 👍")
-        return
-    start_worker_thread(do_like_action(parts[1].strip(), parts[2].strip() if len(parts) > 2 else "👍", message.chat.id), message.chat.id)
+    if len(parts) >= 2:
+        start_worker_thread(do_like_action(parts[1].strip(), parts[2].strip() if len(parts) > 2 else "👍", message.chat.id), message.chat.id)
 
 
 @bot.message_handler(commands=["report"])
@@ -1320,19 +1561,19 @@ def cmd_report(message):
     if message.from_user.id != ADMIN_ID:
         return
     parts = message.text.split(maxsplit=1)
-    if len(parts) < 2:
-        bot.reply_to(message, "ব্যবহার: /report https://t.me/groupname")
-        return
-    start_worker_thread(do_report_action(parts[1].strip(), message.chat.id), message.chat.id)
+    if len(parts) >= 2:
+        start_worker_thread(do_report_action(parts[1].strip(), message.chat.id), message.chat.id)
 
 
 @bot.message_handler(content_types=["text", "photo", "video", "document"])
 def handle_all_messages(message):
     if message.from_user.id != ADMIN_ID:
         return
+
     admin_id = message.from_user.id
     state = login_states.get(admin_id)
 
+    # হোস্ট করার জন্য ডকুমেন্ট আপলোড
     if message.content_type == "document" and state and state.get("step") == "awaiting_host_file":
         login_states.pop(admin_id, None)
         host_uploaded_bot_file(message, message.chat.id)
@@ -1345,112 +1586,142 @@ def handle_all_messages(message):
             login_states[admin_id] = {"step": "awaiting_host_file"}
             bot.reply_to(message, "📦 যে বটটি হোস্ট করতে চান সেটির .py বা .zip ফাইল এখন পাঠান:")
             return
+
         if text == "📋 হোস্টেড বট লিস্ট":
             summary, markup = build_hosted_bots_summary()
             bot.reply_to(message, summary, reply_markup=markup or build_main_reply_keyboard())
             return
+
         if text == "📊 রিপোর্ট চেক":
             send_report_check_message(message.chat.id)
             return
+
         if text == "🎚️ স্পিড মোড":
             cur_label = SPEED_MODES[get_speed_mode(admin_id)]["label"]
             bot.reply_to(message, f"🎚️ বর্তমান স্পিড: {cur_label}", reply_markup=build_speed_markup("set_speed"))
             return
+
         if text == "🔧 অটো-ফিক্স রেস্ট্রিকশন":
-            bot.reply_to(message, "🔧 সব অ্যাকাউন্টের রেস্ট্রিকশন/কুলডাউন/ক্যাশ অটো-ফিক্স হচ্ছে...")
             start_worker_thread(auto_fix_all_sessions_restrictions(message.chat.id, pending_links.get(admin_id)), message.chat.id)
             return
+
         if text == "🗑️ লিংক অল ডিলিট":
             removed = clear_all_links(admin_id)
-            bot.reply_to(message, "🗑️ সব লিংক ডিলিট সম্পন্ন!" if removed > 0 else "ℹ️ ডিলিট করার মতো কোনো লিংক সেভ নেই।", reply_markup=build_main_reply_keyboard())
+            bot.reply_to(message, "🗑️ সব লিংক ডিলিট সম্পন্ন!" if removed > 0 else "ℹ️ কোনো লিংক নেই।", reply_markup=build_main_reply_keyboard())
             return
+
         if text == "⏹️ Stop":
-            stopped = stop_auto_chat(admin_id)
-            bot.reply_to(message, "⏹️ সব Auto Chat লুপ বন্ধ করা হয়েছে।" if stopped else "ℹ️ বর্তমানে কোনো Auto Chat চালু নেই।", reply_markup=build_main_reply_keyboard())
+            stopped_chat = stop_auto_chat(admin_id)
+            stopped_chaos = stop_chaos_react(admin_id)
+            if stopped_chat or stopped_chaos:
+                txt = "⏹️ সব Auto Chat ও Chaos Emoji লুপ বন্ধ।"
+            else:
+                txt = "ℹ️ কোনো Auto Chat বা Chaos লুপ চালু নেই।"
+            bot.reply_to(message, txt, reply_markup=build_main_reply_keyboard())
             return
+
         if text == "❌ বাতিল":
             login_states.pop(admin_id, None)
             start_worker_thread(cancel_login_flow(admin_id), message.chat.id)
-            bot.reply_to(message, "🛑 চলমান প্রসেস বাতিল করা হয়েছে।", reply_markup=build_main_reply_keyboard())
+            bot.reply_to(message, "🛑 বাতিল করা হয়েছে।", reply_markup=build_main_reply_keyboard())
             return
+
         if text == "💬 Auto Chat (1 Link)":
             login_states[admin_id] = {"step": "single_auto_target"}
-            bot.reply_to(message, "🔗 ১টি লিংক মোড — যে গ্রুপ বা পোস্টের লিংকে পাঠাবেন সেটি দিন:")
+            bot.reply_to(message, "🔗 ১টি লিংক মোড — টার্গেট লিংক দিন:")
             return
+
         if text == "💬 Auto Chat (3 Links)":
             login_states[admin_id] = {"step": "multi_auto_target", "targets": [], "current_target": None}
-            bot.reply_to(message, f"🔗 ৩টি লিংক মোড — টার্গেট ১/{MAX_AUTO_CHAT_TARGETS} এর লিংক বা @username দিন:")
+            bot.reply_to(message, f"🔗 ৩টি লিংক মোড — টার্গেট ১/{MAX_AUTO_CHAT_TARGETS} দিন:")
             return
+
         if text == "🚫 ব্যান অল":
-            bot.reply_to(message, "🔄 সব অ্যাকাউন্ট রিফ্রেশ করে ব্যান স্ট্যাটাস চেক করা হচ্ছে...")
             start_worker_thread(check_all_accounts_ban_status(message.chat.id), message.chat.id)
             return
+
         if text == "🔍 লিংক/আইডি চেক":
             login_states[admin_id] = {"step": "awaiting_target_check"}
-            bot.reply_to(message, "🔎 যে টেলিগ্রাম লিংক, @username বা আইডিটি চেক করতে চান সেটি পাঠান:")
+            bot.reply_to(message, "🔎 লিংক বা আইডি দিন:")
             return
+
         if text == "➕ অ্যাকাউন্ট লগইন":
             login_states[admin_id] = {"step": "awaiting_phone"}
-            bot.reply_to(message, "📱 যে অ্যাকাউন্ট লগইন করতে চান তার ফোন নম্বর পাঠান:")
+            bot.reply_to(message, "📱 ফোন নম্বর দিন:")
             return
+
         if text == "📂 অ্যাকাউন্ট লিস্ট":
             sessions = get_session_paths()
-            acc_text = "\n".join(f"• {os.path.basename(p)}.session" for p in sessions) if sessions else "কোনো অ্যাকাউন্ট নেই।"
-            bot.reply_to(message, f"📂 CS_BD সংরক্ষিত ইউনিক সেশনসমূহ ({len(sessions)} টি):\n{acc_text}", reply_markup=build_main_reply_keyboard())
+            acc_text = "\n".join(f"• {os.path.basename(p)}.session" for p in sessions) or "কোনো অ্যাকাউন্ট নেই।"
+            bot.reply_to(message, f"📂 সেশনসমূহ ({len(sessions)}):\n{acc_text}", reply_markup=build_main_reply_keyboard())
             return
+
+        if text == "🌀 Chaos Emoji (0.0s)":
+            link = pending_links.get(admin_id)
+            if link:
+                start_chaos_emoji_loop(admin_id, message.chat.id, link)
+            else:
+                login_states[admin_id] = {"step": "awaiting_chaos_link"}
+                bot.reply_to(message, "🌀 যে পোস্টে 0.0s ইমোজি রোটেশন চালাবেন সেটির লিংক পাঠান:")
+            return
+
         if text in ("👁️ View", "🚩 Report", "🔥 Simple Like", "✨ Rare Like"):
             link = pending_links.get(admin_id)
             if not link:
-                bot.reply_to(message, "⚠️ আগে একটি t.me/... পোস্ট বা চ্যানেল লিংক পাঠান।", reply_markup=build_main_reply_keyboard())
+                bot.reply_to(message, "⚠️ আগে একটি লিংক পাঠান।", reply_markup=build_main_reply_keyboard())
                 return
             if text == "👁️ View":
                 start_worker_thread(do_view_action(link, message.chat.id), message.chat.id)
             elif text == "🚩 Report":
                 start_worker_thread(do_report_action(link, message.chat.id), message.chat.id)
             elif text == "🔥 Simple Like":
-                bot.reply_to(message, f"🔥 CS_BD সিম্পল ইমোজি বেছে নিন:\nলিংক: {link}", reply_markup=build_emoji_picker_markup(SIMPLE_EMOJIS, "react_simple"))
+                bot.reply_to(message, f"🔥 সিম্পল ইমোজি:\n{link}", reply_markup=build_emoji_picker_markup(SIMPLE_EMOJIS, "react_simple"))
             elif text == "✨ Rare Like":
-                bot.reply_to(message, f"✨ CS_BD রেয়ার ইমোজি বেছে নিন:\nলিংক: {link}", reply_markup=build_emoji_picker_markup(RARE_EMOJIS, "react_rare"))
+                bot.reply_to(message, f"✨ রেয়ার ইমোজি:\n{link}", reply_markup=build_emoji_picker_markup(RARE_EMOJIS, "react_rare"))
             return
 
     if state:
         step = state.get("step")
-        if step == "single_auto_target" and message.content_type == "text":
+        if step == "awaiting_chaos_link" and message.content_type == "text":
+            login_states.pop(admin_id, None)
+            start_chaos_emoji_loop(admin_id, message.chat.id, text)
+            return
+        elif step == "single_auto_target" and message.content_type == "text":
             peer, _ = parse_tg_link(text)
             if peer is None:
-                bot.reply_to(message, "❌ সঠিক t.me/... লিংক বা @username দিন।")
+                bot.reply_to(message, "❌ সঠিক লিংক দিন।")
                 return
             record_link(admin_id, text)
             login_states[admin_id] = {"step": "single_auto_payload", "target": text}
-            bot.reply_to(message, f"✍️ টার্গেট: {text}\nএবার টেক্সট, ছবি, ভিডিও বা ফাইল পাঠান (ক্যাপশনও দিতে পারেন):")
+            bot.reply_to(message, f"✍️ টার্গেট: {text}\nটেক্সট, ছবি, ভিডিও বা ফাইল পাঠান:")
             return
-        if step == "single_auto_payload":
+        elif step == "single_auto_payload":
             target = state.get("target") or pending_links.get(admin_id)
             login_states.pop(admin_id, None)
             payload = download_telegram_media(message)
             login_states[admin_id] = {"step": "pending_speed_start", "items": [(target, payload)]}
-            bot.reply_to(message, f"🎚️ কোন স্পিডে শুরু করবেন? ({payload.get('label')})", reply_markup=build_speed_markup("run_speed"))
+            bot.reply_to(message, "🎚️ কোন স্পিডে শুরু করবেন?", reply_markup=build_speed_markup("run_speed"))
             return
-        if step == "multi_auto_target" and message.content_type == "text":
+        elif step == "multi_auto_target" and message.content_type == "text":
             if text.lower() == "done":
                 collected = state.get("targets", [])
                 login_states.pop(admin_id, None)
                 if not collected:
-                    bot.reply_to(message, "⚠️ কোনো টার্গেট দেওয়া হয়নি।")
+                    bot.reply_to(message, "⚠️ কোনো টার্গেট নেই।")
                     return
                 login_states[admin_id] = {"step": "pending_speed_start", "items": collected}
                 bot.reply_to(message, "🎚️ কোন স্পিডে শুরু করবেন?", reply_markup=build_speed_markup("run_speed"))
                 return
             peer, _ = parse_tg_link(text)
             if peer is None:
-                bot.reply_to(message, "❌ সঠিক t.me/... লিংক বা @username দিন (অথবা done লিখুন)।")
+                bot.reply_to(message, "❌ সঠিক লিংক দিন বা done লিখুন।")
                 return
             record_link(admin_id, text)
             state["current_target"] = text
             state["step"] = "multi_auto_payload"
-            bot.reply_to(message, f"✍️ টার্গেট {len(state['targets']) + 1} ({text}) এর জন্য টেক্সট, ছবি, ভিডিও বা ফাইল পাঠান:")
+            bot.reply_to(message, f"✍️ টার্গেট {len(state['targets']) + 1} ({text}) এর পেলোড পাঠান:")
             return
-        if step == "multi_auto_payload":
+        elif step == "multi_auto_payload":
             target = state.get("current_target")
             state["targets"].append((target, download_telegram_media(message)))
             state["current_target"] = None
@@ -1461,33 +1732,31 @@ def handle_all_messages(message):
                 bot.reply_to(message, "🎚️ কোন স্পিডে শুরু করবেন?", reply_markup=build_speed_markup("run_speed"))
             else:
                 state["step"] = "multi_auto_target"
-                bot.reply_to(message, f"🔗 টার্গেট {len(state['targets']) + 1}/{MAX_AUTO_CHAT_TARGETS} এর লিংক দিন (অথবা done লিখুন):")
+                bot.reply_to(message, f"🔗 টার্গেট {len(state['targets']) + 1}/{MAX_AUTO_CHAT_TARGETS} দিন:")
             return
-        if step == "awaiting_auto_chat_payload":
+        elif step == "awaiting_auto_chat_payload":
             target = state.get("target") or pending_links.get(admin_id)
             login_states.pop(admin_id, None)
-            payload = download_telegram_media(message)
-            login_states[admin_id] = {"step": "pending_speed_start", "items": [(target, payload)]}
+            login_states[admin_id] = {"step": "pending_speed_start", "items": [(target, download_telegram_media(message))]}
             bot.reply_to(message, "🎚️ কোন স্পিডে শুরু করবেন?", reply_markup=build_speed_markup("run_speed"))
             return
-        if step == "awaiting_phone" and message.content_type == "text":
-            bot.reply_to(message, f"⏳ {text} নম্বরে OTP পাঠানো হচ্ছে...")
+        elif step == "awaiting_phone" and message.content_type == "text":
             start_worker_thread(send_real_otp(message.chat.id, admin_id, text), message.chat.id)
             return
-        if step == "awaiting_code" and message.content_type == "text":
+        elif step == "awaiting_code" and message.content_type == "text":
             start_worker_thread(verify_real_otp(message.chat.id, admin_id, text), message.chat.id)
             return
-        if step == "awaiting_2fa" and message.content_type == "text":
+        elif step == "awaiting_2fa" and message.content_type == "text":
             start_worker_thread(verify_2fa_password(message.chat.id, admin_id, text), message.chat.id)
             return
-        if step == "awaiting_target_check" and message.content_type == "text":
+        elif step == "awaiting_target_check" and message.content_type == "text":
             login_states.pop(admin_id, None)
             start_worker_thread(check_target_link_or_id(text, message.chat.id), message.chat.id)
             return
 
     if message.content_type == "text" and ("t.me/" in text or text.startswith("@") or text.isdigit() or (text.startswith("-100") and text[1:].isdigit())):
         record_link(admin_id, text)
-        bot.reply_to(message, f"🔗 টার্গেট পাওয়া গেছে:\n{text}\nকী করতে চান বেছে নিন:", reply_markup=build_link_action_markup())
+        bot.reply_to(message, f"🔗 টার্গেট:\n{text}", reply_markup=build_link_action_markup())
 
 
 @bot.callback_query_handler(func=lambda call: True)
@@ -1495,6 +1764,7 @@ def handle_callbacks(call):
     if call.from_user.id != ADMIN_ID:
         bot.answer_callback_query(call.id, "অনুমতি নেই")
         return
+
     admin_id = call.from_user.id
 
     if call.data.startswith("bot_log:"):
@@ -1520,6 +1790,11 @@ def handle_callbacks(call):
             bot.answer_callback_query(call.id, "আগেই বন্ধ")
         return
 
+    if call.data == "act_stop_chaos":
+        stopped = stop_chaos_react(admin_id)
+        bot.answer_callback_query(call.id, "Chaos বন্ধ হয়েছে" if stopped else "চালু নেই")
+        return
+
     if call.data == "act_report_check":
         bot.answer_callback_query(call.id)
         send_report_check_message(call.message.chat.id)
@@ -1529,26 +1804,26 @@ def handle_callbacks(call):
         mode_key = call.data.split(":", 1)[1]
         if mode_key in SPEED_MODES:
             admin_speed_modes[admin_id] = mode_key
-            bot.answer_callback_query(call.id, f"স্পিড সেট: {SPEED_MODES[mode_key]['label']}")
-            bot.send_message(call.message.chat.id, f"✅ স্পিড মোড সেট হয়েছে: {SPEED_MODES[mode_key]['label']}")
+            bot.answer_callback_query(call.id, f"স্পিড: {SPEED_MODES[mode_key]['label']}")
+            bot.send_message(call.message.chat.id, f"✅ স্পিড সেট: {SPEED_MODES[mode_key]['label']}")
         return
 
     if call.data.startswith("run_speed:"):
         mode_key = call.data.split(":", 1)[1]
         state = login_states.get(admin_id)
         if not state or state.get("step") != "pending_speed_start":
-            bot.answer_callback_query(call.id, "পেলোড পাওয়া যায়নি")
+            bot.answer_callback_query(call.id, "পেলোড নেই")
             return
         items = state.get("items", [])
         login_states.pop(admin_id, None)
-        bot.answer_callback_query(call.id, f"{SPEED_MODES[mode_key]['label']} শুরু হচ্ছে...")
+        bot.answer_callback_query(call.id, "শুরু হচ্ছে...")
         start_worker_thread(auto_fix_all_sessions_restrictions(call.message.chat.id, items[0][0] if items else None), call.message.chat.id)
         start_multi_auto_chat_loops(admin_id, call.message.chat.id, items, speed_mode=mode_key)
         return
 
     if call.data == "open_speed_menu":
         bot.answer_callback_query(call.id)
-        bot.send_message(call.message.chat.id, "🎚️ স্পিড মোড বেছে নিন:", reply_markup=build_speed_markup("set_speed"))
+        bot.send_message(call.message.chat.id, "🎚️ স্পিড বেছে নিন:", reply_markup=build_speed_markup("set_speed"))
         return
 
     if call.data == "act_autofix":
@@ -1558,19 +1833,20 @@ def handle_callbacks(call):
 
     if call.data == "act_clear_all_links":
         removed = clear_all_links(admin_id)
-        bot.answer_callback_query(call.id, "সব লিংক ডিলিট হয়েছে!" if removed > 0 else "কোনো লিংক নেই")
+        bot.answer_callback_query(call.id, "ডিলিট হয়েছে!" if removed > 0 else "নেই")
         bot.send_message(call.message.chat.id, "🗑️ সব লিংক ডিলিট সম্পন্ন!", reply_markup=build_main_reply_keyboard())
         return
 
     if call.data == "act_auto_chat_3":
         bot.answer_callback_query(call.id)
         login_states[admin_id] = {"step": "multi_auto_target", "targets": [], "current_target": None}
-        bot.send_message(call.message.chat.id, f"🔗 ৩টি লিংক মোড — টার্গেট ১/{MAX_AUTO_CHAT_TARGETS} এর লিংক দিন:")
+        bot.send_message(call.message.chat.id, f"🔗 ৩টি লিংক মোড — টার্গেট ১/{MAX_AUTO_CHAT_TARGETS} দিন:")
         return
 
     if call.data == "act_stop_auto_chat":
-        stopped = stop_auto_chat(admin_id)
-        bot.answer_callback_query(call.id, "বন্ধ হয়েছে..." if stopped else "কোনো লুপ চালু নেই")
+        stopped_chat = stop_auto_chat(admin_id)
+        stopped_chaos = stop_chaos_react(admin_id)
+        bot.answer_callback_query(call.id, "বন্ধ হচ্ছে..." if (stopped_chat or stopped_chaos) else "নেই")
         return
 
     link = pending_links.get(admin_id)
@@ -1578,28 +1854,38 @@ def handle_callbacks(call):
         bot.answer_callback_query(call.id, "আগে লিংক পাঠান")
         return
 
+    if call.data == "act_chaos_loop":
+        bot.answer_callback_query(call.id, "Chaos Loop চালু হচ্ছে...")
+        start_chaos_emoji_loop(admin_id, call.message.chat.id, link)
+        return
+
     if call.data == "act_auto_chat":
         bot.answer_callback_query(call.id)
         login_states[admin_id] = {"step": "awaiting_auto_chat_payload", "target": link}
-        bot.send_message(call.message.chat.id, f"✍️ টার্গেট: {link}\nটেক্সট, ছবি, ভিডিও বা ফাইল পাঠান:")
+        bot.send_message(call.message.chat.id, f"✍️ টার্গেট: {link}\nপেলোড পাঠান:")
         return
+
     if call.data == "open_simple_emojis":
         bot.answer_callback_query(call.id)
-        bot.edit_message_text(chat_id=call.message.chat.id, message_id=call.message.message_id, text=f"🔥 CS_BD সিম্পল ইমোজি:\n{link}", reply_markup=build_emoji_picker_markup(SIMPLE_EMOJIS, "react_simple"))
+        bot.edit_message_text(chat_id=call.message.chat.id, message_id=call.message.message_id, text=f"🔥 সিম্পল ইমোজি:\n{link}", reply_markup=build_emoji_picker_markup(SIMPLE_EMOJIS, "react_simple"))
         return
+
     if call.data == "open_rare_emojis":
         bot.answer_callback_query(call.id)
-        bot.edit_message_text(chat_id=call.message.chat.id, message_id=call.message.message_id, text=f"✨ CS_BD রেয়ার ইমোজি:\n{link}", reply_markup=build_emoji_picker_markup(RARE_EMOJIS, "react_rare"))
+        bot.edit_message_text(chat_id=call.message.chat.id, message_id=call.message.message_id, text=f"✨ রেয়ার ইমোজি:\n{link}", reply_markup=build_emoji_picker_markup(RARE_EMOJIS, "react_rare"))
         return
+
     if call.data == "back_to_actions":
         bot.answer_callback_query(call.id)
         bot.edit_message_text(chat_id=call.message.chat.id, message_id=call.message.message_id, text=f"🔗 টার্গেট:\n{link}", reply_markup=build_link_action_markup())
         return
+
     if call.data.startswith("react_simple:"):
         emoji = SIMPLE_EMOJIS[int(call.data.split(":", 1)[1])]
         bot.answer_callback_query(call.id, f"{emoji} পাঠানো হচ্ছে...")
         start_worker_thread(do_like_action(link, emoji, call.message.chat.id), call.message.chat.id)
         return
+
     if call.data.startswith("react_rare:"):
         emoji = RARE_EMOJIS[int(call.data.split(":", 1)[1])]
         bot.answer_callback_query(call.id, f"{emoji} পাঠানো হচ্ছে...")
